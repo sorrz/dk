@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """dk - a small live dashboard for Docker containers.
 
-Usage: dk            open the dashboard
-       dk --help     show this help
+Usage: dk                  open the dashboard
+       dk --theme NAME     use a theme for this run only
+       dk --help           show this help
+
+Themes: cyberpunk (default), dark, light, and system, which picks dark or light
+from the desktop setting. Press t to switch; dk remembers the choice.
 
 Keys
   Up/Down or w/s      move
@@ -14,14 +18,17 @@ Keys
   x                   remove a stopped container (asks first)
   h                   hide / show stopped containers
   /                   filter by name or image (Esc clears)
+  t                   next theme
   q                   quit
 
 Needs only Python 3 and the docker command. If your user may not access the
 Docker socket, dk restarts itself through sudo.
 """
+import argparse
 import curses
 import json
 import os
+import pwd
 import re
 import signal
 import subprocess
@@ -40,6 +47,50 @@ UNITS = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12,
          "KIB": 2**10, "MIB": 2**20, "GIB": 2**30, "TIB": 2**40}
 UP_STATES = ("running", "restarting", "paused")
 SORTS = ("name", "status", "cpu", "mem")
+
+# role -> (text, background) as 256-color numbers, then the same for terminals
+# with only 8 colors. None means the background of "text".
+THEMES = {
+    "cyberpunk": {                          # black, hazard yellow, neon cyan, red
+        "text":   (253, 233, 7, 0),
+        "muted":  (245, None, 7, None),
+        "head":   (16, 226, 0, 3),
+        "title":  (226, None, 3, None),
+        "accent": (51, None, 6, None),
+        "ok":     (51, None, 6, None),
+        "warn":   (226, None, 3, None),
+        "bad":    (197, None, 1, None),
+        "select": (16, 51, 0, 6),
+    },
+    "dark": {
+        "text":   (252, 235, 7, 0),
+        "muted":  (246, None, 7, None),
+        "head":   (255, 239, 7, 4),
+        "title":  (111, None, 6, None),
+        "accent": (111, None, 6, None),
+        "ok":     (114, None, 2, None),
+        "warn":   (221, None, 3, None),
+        "bad":    (210, None, 1, None),
+        "select": (235, 111, 0, 6),
+    },
+    "light": {
+        "text":   (235, 231, 0, 7),
+        "muted":  (242, None, 0, None),
+        "head":   (231, 25, 7, 4),
+        "title":  (25, None, 4, None),
+        "accent": (25, None, 4, None),
+        "ok":     (28, None, 2, None),
+        "warn":   (130, None, 5, None),
+        "bad":    (160, None, 1, None),
+        "select": (231, 31, 7, 4),
+    },
+}
+ROLES = tuple(THEMES["cyberpunk"])
+CHOICES = (*THEMES, "system")
+KEYS = (("q", "quit", "quit"), ("space", "start/stop", "on/off"), ("r", "restart", "restart"),
+        ("l", "logs", "log"), ("e", "shell", "sh"), ("x", "remove", "rm"),
+        ("t", "theme", "theme"), ("h", "hide stopped", "hide"), ("/", "filter", "find"),
+        ("◂▸", "sort", "sort"))
 
 
 def docker(*args, timeout=None):
@@ -90,6 +141,60 @@ def short_ports(ports):
             if p not in seen:
                 seen.append(p)
     return " ".join(seen)
+
+
+def system_mode():
+    """'dark' or 'light' as set on the desktop; dark if it does not say."""
+    def ask(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=1).stdout.lower()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    # The cross-desktop setting: 1 is dark, 2 is light, 0 is no preference.
+    m = re.search(r"uint32 ([12])", ask(
+        "gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop",
+        "--object-path", "/org/freedesktop/portal/desktop",
+        "--method", "org.freedesktop.portal.Settings.Read",
+        "org.freedesktop.appearance", "color-scheme"))
+    if m:
+        return "dark" if m[1] == "1" else "light"
+    name = ask("xfconf-query", "-c", "xsettings", "-p", "/Net/ThemeName") or \
+        ask("gsettings", "get", "org.gnome.desktop.interface", "gtk-theme")
+    return "light" if name.strip() and "dark" not in name else "dark"
+
+
+def real_user():
+    """The person running dk, also when it runs through sudo."""
+    uid = os.environ.get("SUDO_UID", "") if os.geteuid() == 0 else ""
+    return pwd.getpwuid(int(uid) if uid.isdigit() else os.geteuid())
+
+
+def theme_file():
+    return os.path.join(real_user().pw_dir, ".config", "dk", "theme")
+
+
+def load_theme():
+    try:
+        with open(theme_file()) as f:
+            name = f.read(32).strip()
+    except (OSError, UnicodeDecodeError):
+        name = ""
+    return name if name in CHOICES else "cyberpunk"
+
+
+def save_theme(name):
+    """Called last, because it gives up root for good to write as the user."""
+    path, user = theme_file(), real_user()
+    try:
+        if os.geteuid() != user.pw_uid:
+            os.setgroups([])
+            os.setgid(user.pw_gid)
+            os.setuid(user.pw_uid)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(name + "\n")
+    except OSError as e:
+        print(f"dk: could not save the theme: {e}", file=sys.stderr)
 
 
 class Data:
@@ -151,29 +256,45 @@ class Data:
 
 
 class UI:
-    def __init__(self, scr, data):
+    def __init__(self, scr, data, theme, mode):
         self.scr, self.data = scr, data
         self.sel_id, self.sel, self.top = None, 0, 0
         self.sort, self.hide, self.filter = "name", False, ""
         self.typing = False         # editing the filter
         self.confirm = None         # container waiting for a y/n on remove
         self.rows = []
-        curses.curs_set(0)
-        self.color = {}
-        if curses.has_colors():
-            curses.use_default_colors()
-            names = ("green", "yellow", "red", "cyan")
-            codes = (curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN)
-            for i, (name, code) in enumerate(zip(names, codes), 1):
-                curses.init_pair(i, code, -1)
-                self.color[name] = curses.color_pair(i)
+        try:
+            curses.curs_set(0)
+        except curses.error:        # terminal cannot hide its cursor
+            pass
+        self.mode = mode            # what the "system" theme resolves to
+        self.set_theme(theme)
         scr.timeout(200)
+
+    def set_theme(self, name):
+        self.theme = name
+        rev, bold, dim = curses.A_REVERSE, curses.A_BOLD, curses.A_DIM
+        style = {"head": bold, "title": bold, "accent": bold, "bad": bold, "select": bold}
+        if curses.has_colors() and curses.COLORS >= 8:
+            theme = THEMES[self.mode if name == "system" else name]
+            at = 0 if curses.COLORS >= 256 else 2
+            for i, role in enumerate(ROLES, 1):
+                fg, bg = theme[role][at:at + 2]
+                curses.init_pair(i, fg, theme["text"][at + 1] if bg is None else bg)
+            self.color = {role: curses.color_pair(i) | style.get(role, 0)
+                          for i, role in enumerate(ROLES, 1)}
+        else:
+            self.color = {**dict.fromkeys(ROLES, 0), **style,
+                          "head": rev | bold, "select": rev, "muted": dim}
+        self.scr.bkgd(" ", self.color["text"])
+        self.scr.clear()
 
     def put(self, y, x, text, attr=0):
         h, w = self.scr.getmaxyx()
-        if 0 <= y < h and x < w - 1:
+        room = w - x - (y == h - 1)     # the bottom right cell is not writable
+        if 0 <= y < h and room > 0:
             try:
-                self.scr.addnstr(y, x, text, w - 1 - x, attr)
+                self.scr.addnstr(y, x, text, room, attr)
             except curses.error:
                 pass
 
@@ -223,8 +344,35 @@ class UI:
             if len(text) > size:
                 text = text[:size - 1] + "…"
             text = text.rjust(size) if key in ("cpu", "mem") else text.ljust(size)
-            self.put(y, x, text, attr | (attrs or {}).get(key, 0))
+            self.put(y, x, text, (attrs or {}).get(key, attr))
             x += size + 2
+
+    def header(self, w):
+        """Row 0: name on the left, counts and theme on the right."""
+        everything, attr = self.data.containers or [], self.color["head"]
+        up = sum(c["state"] in UP_STATES for c in everything)
+        self.put(0, 0, " " * w, attr)
+        title = " ▞▞ DK // DOCKER "
+        theme = f"system: {self.mode}" if self.theme == "system" else self.theme
+        parts = [time.strftime("%H:%M"), theme, f"{up} up / {len(everything) - up} down"]
+        # Drop details from the left until the rest fits.
+        while parts and len(title) + len("  │  ".join(parts[::-1])) + 2 > w:
+            parts.pop()
+        self.put(0, 0, title, attr)
+        right = "  │  ".join(parts[::-1])
+        self.put(0, w - 2 - len(right), right, attr)
+
+    def help(self, y, w):
+        col = self.color
+        full = sum(len(k) + len(text) + 3 for k, text, _ in KEYS) < w
+        x = 2
+        for k, text, short in KEYS:
+            text = text if full else short
+            if x + len(k) + 1 + len(text) > w - 1:
+                break
+            self.put(y, x, k, col["accent"])
+            self.put(y, x + len(k) + 1, text, col["muted"])
+            x += len(k) + len(text) + 3
 
     def draw(self):
         self.scr.erase()
@@ -232,10 +380,11 @@ class UI:
         d, col = self.data, self.color
         cols = self.columns(w)
 
+        self.header(w)
         titles = {k: t + (" ▾" if k == self.sort else "") for k, t, _ in cols}
-        self.line(0, cols, titles, curses.A_BOLD | col.get("cyan", 0))
+        self.line(1, cols, titles, col["title"])
 
-        body = max(1, h - 5)
+        body = max(1, h - 6)
         self.top = max(0, min(self.top, len(self.rows) - body))
         if self.sel < self.top:
             self.top = self.sel
@@ -243,61 +392,57 @@ class UI:
             self.top = self.sel - body + 1
 
         for n, c in enumerate(self.rows[self.top:self.top + body]):
-            y, doing = n + 1, d.pending.get(c["id"])
-            tone = "yellow" if doing or c["state"] in ("paused", "restarting") else \
-                "green" if c["state"] == "running" else \
-                "red" if c["state"] == "dead" or "unhealthy" in c["status"] else ""
-            if "unhealthy" in c["status"]:
-                tone = "red"
-            chosen = self.top + n == self.sel
-            attr = curses.A_REVERSE if chosen else 0 if c["up"] or doing else curses.A_DIM
-            if chosen:
-                self.put(y, 0, " " * w, attr)
-            self.put(y, 0, "●" if c["up"] else "○", attr | col.get(tone, 0))
+            y, doing = n + 2, d.pending.get(c["id"])
+            tone = "bad" if c["state"] == "dead" or "unhealthy" in c["status"] else \
+                "warn" if doing or c["state"] in ("paused", "restarting") else \
+                "ok" if c["state"] == "running" else "muted"
+            base = "text" if c["up"] or doing else "muted"
+            tones = {"status": col[tone], "image": col["muted"], "ports": col["muted"]}
+            if self.top + n == self.sel:
+                base = tone = "select"
+                tones = {}
+                self.put(y, 0, " " * w, col["select"])
+            self.put(y, 0, "●" if c["up"] else "○", col[tone])
             use = c["usage"]
             self.line(y, cols, {
                 "name": c["name"], "image": c["image"], "ports": c["ports"],
                 "status": doing + "…" if doing else c["status"] or c["state"],
                 "cpu": f"{use[0]:.1f}%" if use else "-",
                 "mem": human(use[1]) if use else "-",
-            }, attr, {"status": col.get(tone, 0)})
+            }, col[base], tones)
 
         if not self.rows:
-            self.put(2, 2, "Connecting to docker…" if d.containers is None and not d.error else
+            self.put(3, 2, "Connecting to docker…" if d.containers is None and not d.error else
                      "" if d.containers is None else
-                     "No containers match." if d.containers else "No containers.")
+                     "No containers match." if d.containers else "No containers.", col["muted"])
 
         # Totals
         used = [c["usage"] for c in self.rows if c["usage"]]
         cpu, mem = sum(u[0] for u in used), sum(u[1] for u in used)
-        self.put(h - 4, 0, "─" * w, curses.A_DIM)
+        self.put(h - 4, 0, "─" * w, col["muted"])
         up = sum(c["up"] for c in self.rows)
         self.line(h - 3, cols, {"name": f"TOTAL {up}/{len(self.rows)} up", "cpu": f"{cpu:.1f}%",
-                                "mem": human(mem)}, curses.A_BOLD)
+                                "mem": human(mem)}, col["title"])
         if d.host:
             share = f"{cpu / d.host[0]:.1f}% of {d.host[0]} cores, " \
                     f"{100 * mem / d.host[1]:.1f}% of {human(d.host[1])} RAM"
             end = 2 + sum(c[2] + 2 for c in cols if c[0] in ("name", "status", "cpu", "mem"))
             if end + len(share) < w:
-                self.put(h - 3, end, share, curses.A_DIM)
+                self.put(h - 3, end, share, col["muted"])
 
         # Message line
         if self.confirm:
             self.put(h - 2, 2, f"Remove {self.confirm['name']}? This cannot be undone. y/n",
-                     curses.A_BOLD | col.get("red", 0))
+                     col["bad"])
         elif self.typing:
-            self.put(h - 2, 2, f"Filter: {self.filter}▏ (Enter keeps, Esc clears)", curses.A_BOLD)
+            self.put(h - 2, 2, f"Filter: {self.filter}▏ (Enter keeps, Esc clears)", col["accent"])
         elif d.error:
-            self.put(h - 2, 2, "Docker: " + d.error, col.get("red", 0))
+            self.put(h - 2, 2, "Docker: " + d.error, col["bad"])
         elif d.message:
-            self.put(h - 2, 2, d.message)
+            self.put(h - 2, 2, d.message, col["text"])
         elif self.filter:
-            self.put(h - 2, 2, f"Filter: {self.filter} (Esc clears)")
-        keys = "space start/stop  r restart  l logs  e shell  x remove  " \
-               "h hide stopped  / filter  ◂▸ sort  q quit"
-        if len(keys) + 3 > w:
-            keys = "q quit  spc on/off  r restart  l logs  e sh  x rm  h hide"
-        self.put(h - 1, 2, keys, curses.A_DIM)
+            self.put(h - 2, 2, f"Filter: {self.filter} (Esc clears)", col["accent"])
+        self.help(h - 1, w)
         self.scr.refresh()
 
     def outside(self, *args, fail_codes=None):
@@ -341,7 +486,7 @@ class UI:
             return True
 
         k = k.lower() if isinstance(k, str) else k
-        page = max(1, self.scr.getmaxyx()[0] - 6)
+        page = max(1, self.scr.getmaxyx()[0] - 7)
         moves = {curses.KEY_UP: -1, "w": -1, curses.KEY_DOWN: 1, "s": 1,
                  curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
                  curses.KEY_HOME: -10**6, curses.KEY_END: 10**6}
@@ -357,6 +502,8 @@ class UI:
             self.hide = not self.hide
         elif k == "/":
             self.typing = True
+        elif k == "t":
+            self.set_theme(CHOICES[(CHOICES.index(self.theme) + 1) % len(CHOICES)])
         elif k == "\033":
             self.filter = self.data.message = ""
         elif self.rows:
@@ -400,27 +547,47 @@ class UI:
 
 
 def main():
-    if len(sys.argv) > 1:
+    parser = argparse.ArgumentParser(prog="dk", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--theme", choices=CHOICES)
+    # Internal: sudo hides the desktop session, so the mode is passed along.
+    parser.add_argument("--mode", choices=("dark", "light"), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.help:
         print(__doc__.strip())
-        return 0 if sys.argv[1] in ("-h", "--help") else 2
+        return 0
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("dk needs an interactive terminal", file=sys.stderr)
         return 1
+    mode = args.mode or system_mode()
     ok, _, err = docker("ps", "-q", timeout=15)
     if not ok and "permission denied" in err.lower() and os.geteuid() != 0:
         print("Your user cannot access Docker, so dk is restarting with sudo.")
+        extra = ["--theme", args.theme] if args.theme else []
         try:
-            os.execvp("sudo", ["sudo", sys.executable, "-I", os.path.abspath(__file__)])
+            os.execvp("sudo", ["sudo", sys.executable, "-I", os.path.abspath(__file__),
+                               "--mode", mode, *extra])
         except OSError as e:
             err = f"{err}\ncould not run sudo: {e}"
     if not ok:
         print(f"dk: {err}", file=sys.stderr)
         return 1
     os.environ.setdefault("ESCDELAY", "25")
+    start = theme = args.theme or load_theme()
+
+    def run(scr):
+        nonlocal theme
+        ui = UI(scr, Data(), start, mode)
+        try:
+            ui.run()
+        finally:
+            theme = ui.theme
     try:
-        curses.wrapper(lambda scr: UI(scr, Data()).run())
+        curses.wrapper(run)
     except KeyboardInterrupt:
         pass
+    if theme != start:
+        save_theme(theme)
     return 0
 
 

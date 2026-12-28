@@ -26,6 +26,16 @@ itself through sudo.
 | `x` | Remove a stopped container (asks first) |
 | `h` | Hide / show stopped containers |
 | `/` | Filter by name or image (Esc clears) |
+| `t` | Next theme |
 | `q` | Quit |
 
 Space and `r` act immediately, without asking.
+
+## Themes
+
+- `cyberpunk` (default): black, yellow, cyan and red
+- `dark` and `light`: calmer palettes
+- `system`: dark or light, following the desktop setting when `dk` starts
+
+Press `t` to switch. The choice is saved in `~/.config/dk/theme` when you quit.
+`dk --theme light` uses a theme for one run only.
