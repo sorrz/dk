@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""dk - a small live dashboard for Docker containers.
+
+Usage: dk            open the dashboard
+       dk --help     show this help
+
+Keys
+  Up/Down or w/s      move
+  Left/Right or a/d   change sort column
+  Space               start / stop (resumes a paused container)
+  r                   restart
+  l or Enter          follow logs (Ctrl-C returns)
+  e                   open a shell in the container (exit returns)
+  x                   remove a stopped container (asks first)
+  h                   hide / show stopped containers
+  /                   filter by name or image (Esc clears)
+  q                   quit
+
+Needs only Python 3 and the docker command. If your user may not access the
+Docker socket, dk restarts itself through sudo.
+"""
+import curses
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+REFRESH = 2.0   # seconds between container list refreshes
+SHELL = "command -v bash >/dev/null 2>&1 && exec bash; exec sh"
+# Fields are listed one by one because '{{json .}}' makes docker compute disk
+# sizes on every call, which is slow.
+PS_FIELDS = ("ID", "Names", "Image", "State", "Status", "Ports")
+PS_FORMAT = "\t".join("{{json .%s}}" % f for f in PS_FIELDS)
+STATS_FORMAT = "\t".join("{{json .%s}}" % f for f in ("ID", "CPUPerc", "MemUsage"))
+UNITS = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12,
+         "KIB": 2**10, "MIB": 2**20, "GIB": 2**30, "TIB": 2**40}
+UP_STATES = ("running", "restarting", "paused")
+SORTS = ("name", "status", "cpu", "mem")
+
+
+def docker(*args, timeout=None):
+    """Run docker; return (ok, stdout, last error line)."""
+    try:
+        p = subprocess.run(["docker", *args], capture_output=True, text=True,
+                           errors="replace", stdin=subprocess.DEVNULL,
+                           timeout=timeout, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        return False, "", "docker did not answer in time"
+    except OSError as e:
+        return False, "", str(e)
+    err = p.stderr.strip().splitlines()
+    return p.returncode == 0, p.stdout, err[-1] if err else "docker failed"
+
+
+def parse_size(text):
+    m = re.match(r"\s*([\d.]+)\s*([A-Za-z]+)", text)
+    return float(m[1]) * UNITS.get(m[2].upper(), 0) if m else 0.0
+
+
+def parse_cpu(text):
+    try:
+        return float(text.rstrip("%"))
+    except ValueError:
+        return 0.0
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.2f} GiB"
+
+
+def rows_of(out):
+    return [[json.loads(v) for v in line.split("\t")]
+            for line in out.splitlines() if line.strip()]
+
+
+def short_ports(ports):
+    """'0.0.0.0:8080->80/tcp, [::]:8080->80/tcp' -> '8080->80'"""
+    seen = []
+    for p in ports.split(", "):
+        if "->" in p:
+            p = re.sub(r"^.*:(?=[\d-]+->)", "", p).replace("/tcp", "")
+            if p not in seen:
+                seen.append(p)
+    return " ".join(seen)
+
+
+class Data:
+    """Docker state, kept fresh by background threads so the UI never blocks."""
+
+    def __init__(self):
+        self.containers = None      # None until the first answer
+        self.stats = {}             # id -> (cpu %, mem bytes)
+        self.pending = {}           # id -> "stopping" etc.
+        self.host = None            # (cpu count, memory bytes)
+        self.error = ""             # docker unreachable
+        self.message = ""           # result of the last action
+        self.ps_lock = threading.Lock()
+        for loop in (self.ps_loop, self.stats_loop):
+            threading.Thread(target=loop, daemon=True).start()
+
+    def refresh(self):
+        with self.ps_lock:
+            ok, out, err = docker("ps", "-a", "--format", PS_FORMAT, timeout=15)
+            if not ok:
+                self.error = err
+                return
+            found = []
+            for cid, name, image, state, status, ports in rows_of(out):
+                found.append({"id": cid[:12], "name": name, "image": image,
+                              "state": state, "status": status,
+                              "ports": short_ports(ports)})
+            self.containers, self.error = found, ""
+
+    def ps_loop(self):
+        while True:
+            self.refresh()
+            time.sleep(REFRESH)
+
+    def stats_loop(self):
+        while True:
+            if self.host is None:
+                ok, out, _ = docker("info", "--format", "{{.NCPU}} {{.MemTotal}}", timeout=15)
+                if ok and len(out.split()) == 2:
+                    cpus, mem = out.split()
+                    self.host = int(cpus), int(mem)
+            ok, out, _ = docker("stats", "--no-stream", "--format", STATS_FORMAT, timeout=30)
+            self.stats = {cid[:12]: (parse_cpu(cpu), parse_size(mem.split("/")[0]))
+                          for cid, cpu, mem in rows_of(out)} if ok else {}
+            time.sleep(0.5)     # docker itself spends about 2 s sampling
+
+    def act(self, c, command, doing, done):
+        if c["id"] in self.pending:
+            return
+        self.pending[c["id"]] = doing
+        self.message = ""
+
+        def work():
+            ok, _, err = docker(command, c["id"])
+            self.message = f"{c['name']} {done}" if ok else f"{c['name']}: {err}"
+            self.refresh()
+            self.pending.pop(c["id"], None)
+        threading.Thread(target=work, daemon=True).start()
+
+
+class UI:
+    def __init__(self, scr, data):
+        self.scr, self.data = scr, data
+        self.sel_id, self.sel, self.top = None, 0, 0
+        self.sort, self.hide, self.filter = "name", False, ""
+        self.typing = False         # editing the filter
+        self.confirm = None         # container waiting for a y/n on remove
+        self.rows = []
+        curses.curs_set(0)
+        self.color = {}
+        if curses.has_colors():
+            curses.use_default_colors()
+            names = ("green", "yellow", "red", "cyan")
+            codes = (curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN)
+            for i, (name, code) in enumerate(zip(names, codes), 1):
+                curses.init_pair(i, code, -1)
+                self.color[name] = curses.color_pair(i)
+        scr.timeout(200)
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w - 1:
+            try:
+                self.scr.addnstr(y, x, text, w - 1 - x, attr)
+            except curses.error:
+                pass
+
+    def update_rows(self):
+        """Take the snapshot that is drawn and that the next key acts on."""
+        stats, needle = self.data.stats, self.filter.lower()
+        rows = []
+        for c in self.data.containers or []:
+            up = c["state"] in UP_STATES
+            if self.hide and not up and c["id"] not in self.data.pending:
+                continue
+            if needle not in (c["name"] + " " + c["image"]).lower():
+                continue
+            rows.append({**c, "up": up, "usage": stats.get(c["id"]) if up else None})
+        rows.sort(key=lambda c: c["name"].lower())
+        if self.sort == "status":
+            rows.sort(key=lambda c: (not c["up"], c["state"]))
+        elif self.sort in ("cpu", "mem"):
+            i = self.sort == "mem"
+            rows.sort(key=lambda c: -c["usage"][i] if c["usage"] else 1)
+        self.rows = rows
+        # Follow the selected container, not the line number, when rows move.
+        for i, c in enumerate(rows):
+            if c["id"] == self.sel_id:
+                self.sel = i
+        self.select(self.sel)
+
+    def select(self, i):
+        self.sel = max(0, min(i, len(self.rows) - 1))
+        self.sel_id = self.rows[self.sel]["id"] if self.rows else None
+
+    def columns(self, width):
+        """[(key, title, width)] - the least important drop out when narrow."""
+        name = max([len(c["name"]) for c in self.rows] + [22])
+        cols = [("name", "NAME", min(name, 36)), ("cpu", "CPU", 8), ("mem", "RAM", 10)]
+        for key, title, size, pos in (("status", "STATUS", 26, 1), ("image", "IMAGE", 28, 4),
+                                      ("ports", "PORTS", 24, 5)):
+            if 2 + sum(c[2] + 2 for c in cols) + size > width:
+                break
+            cols.insert(pos, (key, title, size))
+        return cols
+
+    def line(self, y, cols, values, attr=0, attrs=None):
+        x = 2
+        for key, _, size in cols:
+            text = str(values.get(key, ""))
+            if len(text) > size:
+                text = text[:size - 1] + "…"
+            text = text.rjust(size) if key in ("cpu", "mem") else text.ljust(size)
+            self.put(y, x, text, attr | (attrs or {}).get(key, 0))
+            x += size + 2
+
+    def draw(self):
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        d, col = self.data, self.color
+        cols = self.columns(w)
+
+        titles = {k: t + (" ▾" if k == self.sort else "") for k, t, _ in cols}
+        self.line(0, cols, titles, curses.A_BOLD | col.get("cyan", 0))
+
+        body = max(1, h - 5)
+        self.top = max(0, min(self.top, len(self.rows) - body))
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + body:
+            self.top = self.sel - body + 1
+
+        for n, c in enumerate(self.rows[self.top:self.top + body]):
+            y, doing = n + 1, d.pending.get(c["id"])
+            tone = "yellow" if doing or c["state"] in ("paused", "restarting") else \
+                "green" if c["state"] == "running" else \
+                "red" if c["state"] == "dead" or "unhealthy" in c["status"] else ""
+            if "unhealthy" in c["status"]:
+                tone = "red"
+            chosen = self.top + n == self.sel
+            attr = curses.A_REVERSE if chosen else 0 if c["up"] or doing else curses.A_DIM
+            if chosen:
+                self.put(y, 0, " " * w, attr)
+            self.put(y, 0, "●" if c["up"] else "○", attr | col.get(tone, 0))
+            use = c["usage"]
+            self.line(y, cols, {
+                "name": c["name"], "image": c["image"], "ports": c["ports"],
+                "status": doing + "…" if doing else c["status"] or c["state"],
+                "cpu": f"{use[0]:.1f}%" if use else "-",
+                "mem": human(use[1]) if use else "-",
+            }, attr, {"status": col.get(tone, 0)})
+
+        if not self.rows:
+            self.put(2, 2, "Connecting to docker…" if d.containers is None and not d.error else
+                     "" if d.containers is None else
+                     "No containers match." if d.containers else "No containers.")
+
+        # Totals
+        used = [c["usage"] for c in self.rows if c["usage"]]
+        cpu, mem = sum(u[0] for u in used), sum(u[1] for u in used)
+        self.put(h - 4, 0, "─" * w, curses.A_DIM)
+        up = sum(c["up"] for c in self.rows)
+        self.line(h - 3, cols, {"name": f"TOTAL {up}/{len(self.rows)} up", "cpu": f"{cpu:.1f}%",
+                                "mem": human(mem)}, curses.A_BOLD)
+        if d.host:
+            share = f"{cpu / d.host[0]:.1f}% of {d.host[0]} cores, " \
+                    f"{100 * mem / d.host[1]:.1f}% of {human(d.host[1])} RAM"
+            end = 2 + sum(c[2] + 2 for c in cols if c[0] in ("name", "status", "cpu", "mem"))
+            if end + len(share) < w:
+                self.put(h - 3, end, share, curses.A_DIM)
+
+        # Message line
+        if self.confirm:
+            self.put(h - 2, 2, f"Remove {self.confirm['name']}? This cannot be undone. y/n",
+                     curses.A_BOLD | col.get("red", 0))
+        elif self.typing:
+            self.put(h - 2, 2, f"Filter: {self.filter}▏ (Enter keeps, Esc clears)", curses.A_BOLD)
+        elif d.error:
+            self.put(h - 2, 2, "Docker: " + d.error, col.get("red", 0))
+        elif d.message:
+            self.put(h - 2, 2, d.message)
+        elif self.filter:
+            self.put(h - 2, 2, f"Filter: {self.filter} (Esc clears)")
+        keys = "space start/stop  r restart  l logs  e shell  x remove  " \
+               "h hide stopped  / filter  ◂▸ sort  q quit"
+        if len(keys) + 3 > w:
+            keys = "q quit  spc on/off  r restart  l logs  e sh  x rm  h hide"
+        self.put(h - 1, 2, keys, curses.A_DIM)
+        self.scr.refresh()
+
+    def outside(self, *args, fail_codes=None):
+        """Give the terminal to an interactive docker command, then return."""
+        curses.def_prog_mode()
+        curses.endwin()
+        print("\033[2J\033[H", end="", flush=True)
+        interrupted = []
+        # A Python handler is reset to the default in the child, so Ctrl-C
+        # ends docker but not dk.
+        old = signal.signal(signal.SIGINT, lambda *_: interrupted.append(1))
+        try:
+            code = subprocess.run(["docker", *args]).returncode
+        finally:
+            signal.signal(signal.SIGINT, old)
+        if not interrupted and (fail_codes is None or code in fail_codes):
+            try:
+                input("\n[dk] Press Enter to go back ")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        curses.reset_prog_mode()
+        curses.flushinp()
+        self.scr.clear()
+
+    def key(self, k):
+        """Handle one key; return False to quit."""
+        if self.confirm:
+            c, self.confirm = self.confirm, None
+            if k in ("y", "Y"):
+                self.data.act(c, "rm", "removing", "removed")
+            return True
+        if self.typing:
+            if k in ("\n", "\r", curses.KEY_ENTER):
+                self.typing = False
+            elif k == "\033":
+                self.typing, self.filter = False, ""
+            elif k in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                self.filter = self.filter[:-1]
+            elif isinstance(k, str) and k.isprintable():
+                self.filter += k
+            return True
+
+        k = k.lower() if isinstance(k, str) else k
+        page = max(1, self.scr.getmaxyx()[0] - 6)
+        moves = {curses.KEY_UP: -1, "w": -1, curses.KEY_DOWN: 1, "s": 1,
+                 curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
+                 curses.KEY_HOME: -10**6, curses.KEY_END: 10**6}
+        if k == "q":
+            return False
+        if k in moves:
+            self.select(self.sel + moves[k])
+        elif k in (curses.KEY_LEFT, "a"):
+            self.sort = SORTS[SORTS.index(self.sort) - 1]
+        elif k in (curses.KEY_RIGHT, "d"):
+            self.sort = SORTS[(SORTS.index(self.sort) + 1) % len(SORTS)]
+        elif k == "h":
+            self.hide = not self.hide
+        elif k == "/":
+            self.typing = True
+        elif k == "\033":
+            self.filter = self.data.message = ""
+        elif self.rows:
+            self.container_key(k, self.rows[self.sel])
+        return True
+
+    def container_key(self, k, c):
+        d = self.data
+        if k == " ":
+            if c["state"] == "paused":
+                d.act(c, "unpause", "resuming", "resumed")
+            elif c["up"]:
+                d.act(c, "stop", "stopping", "stopped")
+            else:
+                d.act(c, "start", "starting", "started")
+        elif k == "r":
+            d.act(c, "restart", "restarting", "restarted")
+        elif k in ("l", "\n", "\r", curses.KEY_ENTER):
+            self.outside("logs", "-f", "--tail", "200", c["id"])
+        elif k == "e":
+            if c["state"] == "running":
+                self.outside("exec", "-it", c["id"], "sh", "-c", SHELL, fail_codes=(126, 127))
+            else:
+                d.message = f"{c['name']} is not running"
+        elif k == "x":
+            if c["up"]:
+                d.message = f"Stop {c['name']} before removing it"
+            elif c["id"] not in d.pending:
+                self.confirm = c
+
+    def run(self):
+        while True:
+            self.update_rows()
+            self.draw()
+            try:
+                k = self.scr.get_wch()
+            except curses.error:    # no key within the timeout
+                continue
+            if not self.key(k):
+                return
+
+
+def main():
+    if len(sys.argv) > 1:
+        print(__doc__.strip())
+        return 0 if sys.argv[1] in ("-h", "--help") else 2
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("dk needs an interactive terminal", file=sys.stderr)
+        return 1
+    ok, _, err = docker("ps", "-q", timeout=15)
+    if not ok and "permission denied" in err.lower() and os.geteuid() != 0:
+        print("Your user cannot access Docker, so dk is restarting with sudo.")
+        try:
+            os.execvp("sudo", ["sudo", sys.executable, "-I", os.path.abspath(__file__)])
+        except OSError as e:
+            err = f"{err}\ncould not run sudo: {e}"
+    if not ok:
+        print(f"dk: {err}", file=sys.stderr)
+        return 1
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(lambda scr: UI(scr, Data()).run())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
